@@ -403,11 +403,12 @@ public final class Client {
         threads.put(newClientThread(props, tracer.wrap(client, "ClientThread"), threads.size()), client);
       }
 
-      st = System.currentTimeMillis();
-
       for (Thread t : threads.keySet()) {
         t.start();
       }
+      // The run, and its maxexecutiontime, start once every client is set up
+      awaitSetUp(clients, threadcount);
+      st = System.currentTimeMillis();
 
       if (maxExecutionTime > 0) {
         terminator = new TerminatorThread(maxExecutionTime, threads.keySet(), workload);
@@ -464,6 +465,7 @@ public final class Client {
     boolean initFailed = false;
     boolean dotransactions = Boolean.valueOf(props.getProperty(DO_TRANSACTIONS_PROPERTY, String.valueOf(true)));
     final List<ClientThread> clients = new ArrayList<>(threadcount);
+    ClientPhase phase = null;
     try (final TraceScope span = tracer.newScope(CLIENT_INIT_SPAN)) {
       int opcount;
       if (dotransactions) {
@@ -479,6 +481,9 @@ public final class Client {
         threadcount = opcount;
         System.out.println("Warning: the threadcount is bigger than recordcount, the threadcount will be recordcount!");
       }
+      // The process's arrivals, with -target and poisson arrivals, form one schedule shared by its threads
+      boolean poisson = "poisson".equals(props.getProperty(ClientThread.TARGET_ARRIVAL_PROPERTY));
+      phase = new ClientPhase(threadcount, poisson ? targetperthreadperms * threadcount : 0);
       for (int threadid = 0; threadid < threadcount; threadid++) {
         DB db;
         try {
@@ -500,6 +505,7 @@ public final class Client {
             completeLatch);
         t.setThreadId(threadid);
         t.setThreadCount(threadcount);
+        t.setPhase(phase);
         clients.add(t);
       }
 
@@ -559,6 +565,25 @@ public final class Client {
     }
   }
 
+  /**
+   * Waits for the clients of a phase to be set up (their db.init and workload initThread), for at most
+   * 600 seconds.
+   */
+  private static void awaitSetUp(List<ClientThread> clients, int threadcount) {
+    if (clients.isEmpty()) {
+      return;
+    }
+    long begin = System.currentTimeMillis();
+    try {
+      if (!clients.get(0).getPhase().awaitSetUp(600)) {
+        System.err.println("Warning: not every client was set up after 600 s; starting anyway.");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    System.err.println("Set up " + threadcount + " clients in " + (System.currentTimeMillis() - begin) + " ms.");
+  }
+
   private static void runWarmup(Properties props, String dbname, int threadcount,
                                 double targetperthreadperms, Workload workload, Tracer tracer,
                                 long warmupExecutionTime) {
@@ -582,6 +607,7 @@ public final class Client {
     for (Thread t : warmupThreads.keySet()) {
       t.start();
     }
+    awaitSetUp(warmupClients, threadcount);
     Thread warmupTerminator = new TerminatorThread(warmupExecutionTime, warmupThreads.keySet(), workload);
     warmupTerminator.start();
     for (Thread t : warmupThreads.keySet()) {

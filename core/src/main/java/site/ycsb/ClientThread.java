@@ -55,6 +55,10 @@ public class ClientThread implements Runnable {
   private long nextDeadlineNs;
   private int scheduledOps;
   private java.util.Random arrivalRandom;
+  /** Whether nextDeadlineNs holds an arrival of the shared schedule. */
+  private boolean claimedArrival;
+  /** What the threads of the phase share (start barrier, Poisson schedule), or null. */
+  private ClientPhase phase;
   private final Measurements measurements;
 
   /**
@@ -101,6 +105,14 @@ public class ClientThread implements Runnable {
     threadid = threadId;
   }
 
+  public ClientPhase getPhase() {
+    return phase;
+  }
+
+  public void setPhase(final ClientPhase clientPhase) {
+    phase = clientPhase;
+  }
+
   public void setThreadCount(final int threadCount) {
     threadcount = threadCount;
   }
@@ -116,6 +128,7 @@ public class ClientThread implements Runnable {
     } catch (DBException e) {
       e.printStackTrace();
       e.printStackTrace(System.out);
+      setUpDone();
       return;
     }
 
@@ -124,7 +137,14 @@ public class ClientThread implements Runnable {
     } catch (WorkloadException e) {
       e.printStackTrace();
       e.printStackTrace(System.out);
+      setUpDone();
       return;
+    }
+
+    // Start with the other threads of the phase, once all of them are set up
+    setUpDone();
+    if (phase != null) {
+      phase.awaitStart();
     }
 
     //NOTE: Switching to using nanoTime and parkNanos for time management here such that the measurements
@@ -142,6 +162,10 @@ public class ClientThread implements Runnable {
     try {
       if (dotransactions) {
         long startTimeNanos = System.nanoTime();
+        if (sharedArrivals()) {
+          // The first operation waits for its arrival too
+          throttleNanos(startTimeNanos);
+        }
 
         while (((opcount == 0) || (opsdone < opcount)) && !workload.isStopRequested()) {
           
@@ -232,7 +256,16 @@ public class ClientThread implements Runnable {
     if (targetOpsPerMs > 0) {
       // delay until next tick
       long deadline;
-      if (poissonArrivals) {
+      if (sharedArrivals()) {
+        // The next arrival of the process, once the previous operation completed; a failed one (not counted
+        // in opsdone) is retried at once with the same intended start time
+        if (!claimedArrival || scheduledOps < opsdone) {
+          nextDeadlineNs = phase.nextArrivalNs();
+          scheduledOps = opsdone;
+          claimedArrival = true;
+        }
+        deadline = nextDeadlineNs;
+      } else if (poissonArrivals) {
         // The first arrival comes after an exponential gap too, which also spreads the threads out.
         if (scheduledOps == 0 && nextDeadlineNs == 0) {
           nextDeadlineNs = startTimeNanos + exponentialGapNs();
@@ -250,6 +283,17 @@ public class ClientThread implements Runnable {
       sleepUntil(deadline);
       measurements.setIntendedStartTimeNs(deadline);
     }
+  }
+
+  private void setUpDone() {
+    if (phase != null) {
+      phase.setUpDone();
+    }
+  }
+
+  /** Whether this thread takes its arrivals from the Poisson schedule shared by the process. */
+  private boolean sharedArrivals() {
+    return poissonArrivals && targetOpsPerMs > 0 && phase != null && phase.hasSharedSchedule();
   }
 
   /** An exponential inter-arrival time of mean targetOpsTickNs. */
