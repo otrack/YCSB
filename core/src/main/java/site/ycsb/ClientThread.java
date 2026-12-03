@@ -27,6 +27,12 @@ import java.util.concurrent.locks.LockSupport;
  * A thread for executing transactions or data inserts to the database.
  */
 public class ClientThread implements Runnable {
+  /**
+   * The arrival process of a throttled thread (-target): "deterministic" (default), one operation
+   * every 1/rate, or "poisson", exponential gaps of mean 1/rate. Either way a late operation is not
+   * skipped, and the latency measured from the intended start time charges the lag to the system.
+   */
+  public static final String TARGET_ARRIVAL_PROPERTY = "target.arrival";
   // Counts down each of the clients completing.
   private final CountDownLatch completeLatch;
 
@@ -43,6 +49,12 @@ public class ClientThread implements Runnable {
   private Object workloadstate;
   private Properties props;
   private long targetOpsTickNs;
+  /** Poisson arrivals (exponential gaps of mean targetOpsTickNs) rather than a fixed spacing. */
+  private boolean poissonArrivals;
+  /** With Poisson arrivals: the intended start time of the next operation, and how many it accounts for. */
+  private long nextDeadlineNs;
+  private int scheduledOps;
+  private java.util.Random arrivalRandom;
   private final Measurements measurements;
 
   /**
@@ -68,6 +80,18 @@ public class ClientThread implements Runnable {
       targetOpsTickNs = (long) (1000000 / targetOpsPerMs);
     }
     this.props = props;
+    String arrival = props.getProperty(TARGET_ARRIVAL_PROPERTY, "deterministic");
+    switch (arrival) {
+    case "deterministic":
+      poissonArrivals = false;
+      break;
+    case "poisson":
+      poissonArrivals = true;
+      break;
+    default:
+      throw new IllegalArgumentException(TARGET_ARRIVAL_PROPERTY + " must be deterministic or poisson, not "
+          + arrival);
+    }
     measurements = Measurements.getMeasurements();
     spinSleep = Boolean.valueOf(this.props.getProperty("spin.sleep", "false"));
     this.completeLatch = completeLatch;
@@ -109,8 +133,10 @@ public class ClientThread implements Runnable {
     //spread the thread operations out so they don't all hit the DB at the same time
     // GH issue 4 - throws exception if _target>1 because random.nextInt argument must be >0
     // and the sleep() doesn't make sense for granularities < 1 ms anyway
-    if ((targetOpsPerMs > 0) && (targetOpsPerMs <= 1.0)) {
-      long randomMinorDelay = ThreadLocalRandom.current().nextInt((int) targetOpsTickNs);
+    if ((targetOpsPerMs > 0) && (targetOpsPerMs <= 1.0) && !poissonArrivals) {
+      // nextLong: at under 1 op/s per thread the tick exceeds Integer.MAX_VALUE ns (2.1 s), and the former
+      // nextInt((int) tick) threw on the negative bound, killing the thread before its first operation.
+      long randomMinorDelay = ThreadLocalRandom.current().nextLong(targetOpsTickNs);
       sleepUntil(System.nanoTime() + randomMinorDelay);
     }
     try {
@@ -183,11 +209,21 @@ public class ClientThread implements Runnable {
     }
   }
 
-  private static void sleepUntil(long deadline) {
-    while (System.nanoTime() < deadline) {
+  /** Longest uninterrupted park, so that a thread with a long gap ahead still notices a stop request. */
+  private static final long MAX_PARK_NS = 100_000_000L;
+
+  /**
+   * Sleeps until {@code deadline}, or until the workload is asked to stop: at a low rate per thread a
+   * gap can last seconds, and sleeping through it would stretch the run (and deflate its throughput)
+   * well past maxexecutiontime.
+   */
+  private void sleepUntil(long deadline) {
+    long now = System.nanoTime();
+    while (now < deadline && !workload.isStopRequested()) {
       if (!spinSleep) {
-        LockSupport.parkNanos(deadline - System.nanoTime());
+        LockSupport.parkNanos(Math.min(deadline - now, MAX_PARK_NS));
       }
+      now = System.nanoTime();
     }
   }
 
@@ -195,10 +231,33 @@ public class ClientThread implements Runnable {
     //throttle the operations
     if (targetOpsPerMs > 0) {
       // delay until next tick
-      long deadline = startTimeNanos + opsdone * targetOpsTickNs;
+      long deadline;
+      if (poissonArrivals) {
+        // The first arrival comes after an exponential gap too, which also spreads the threads out.
+        if (scheduledOps == 0 && nextDeadlineNs == 0) {
+          nextDeadlineNs = startTimeNanos + exponentialGapNs();
+        }
+        // One gap per completed operation: a failed one (not counted in opsdone) is retried at once,
+        // with the same intended start time, as with the fixed spacing.
+        while (scheduledOps < opsdone) {
+          nextDeadlineNs += exponentialGapNs();
+          scheduledOps++;
+        }
+        deadline = nextDeadlineNs;
+      } else {
+        deadline = startTimeNanos + opsdone * targetOpsTickNs;
+      }
       sleepUntil(deadline);
       measurements.setIntendedStartTimeNs(deadline);
     }
+  }
+
+  /** An exponential inter-arrival time of mean targetOpsTickNs. */
+  private long exponentialGapNs() {
+    if (arrivalRandom == null) {
+      arrivalRandom = new java.util.Random(31L * threadid + System.nanoTime());
+    }
+    return (long) (-Math.log(1.0 - arrivalRandom.nextDouble()) * targetOpsTickNs);
   }
 
   /**

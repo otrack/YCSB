@@ -130,6 +130,15 @@ public final class Client {
   public static final String TARGET_PROPERTY = "target";
 
   /**
+   * The kind of threads running the clients: "platform" (default) or "virtual" (Java 21 virtual
+   * threads). Virtual threads make thousands of mostly idle clients cheap, e.g. for a low target rate
+   * per thread. Each client remains one blocking session either way. A binding that blocks in native
+   * code (JNI) pins the carrier thread of a virtual thread, which caps the concurrency at the number
+   * of carriers: keep platform threads for such bindings.
+   */
+  public static final String CLIENT_THREADS_PROPERTY = "client.threads";
+
+  /**
    * The maximum amount of time (in seconds) for which the benchmark will be run.
    */
   public static final String MAX_EXECUTION_TIME = "maxexecutiontime";
@@ -181,6 +190,10 @@ public final class Client {
         "        \"threadcount\" property using -p");
     System.out.println("  -target n: attempt to do n operations per second (default: unlimited) - can also\n" +
         "       be specified as the \"target\" property using -p");
+    System.out.println("  -p target.arrival=deterministic|poisson: with -target, the arrivals of each thread\n" +
+        "        (default: deterministic, evenly spaced; poisson: exponential gaps)");
+    System.out.println("  -p client.threads=platform|virtual: kind of the client threads (default: platform;\n" +
+        "        virtual: Java 21 virtual threads, cheap by the thousands, but pinned by JNI calls)");
     System.out.println("  -load:  run the loading phase of the workload");
     System.out.println("  -t:  run the transactions phase of the workload (default)");
     System.out.println("  -db dbname: specify the name of the DB to use (default: site.ycsb.BasicDB) - \n" +
@@ -387,7 +400,7 @@ public final class Client {
 
       final Map<Thread, ClientThread> threads = new HashMap<>(threadcount);
       for (ClientThread client : clients) {
-        threads.put(new Thread(tracer.wrap(client, "ClientThread")), client);
+        threads.put(newClientThread(props, tracer.wrap(client, "ClientThread"), threads.size()), client);
       }
 
       st = System.currentTimeMillis();
@@ -531,6 +544,21 @@ public final class Client {
    * Runs the warm-up phase: executes the workload for {@code warmupExecutionTime} seconds
    * using separate client threads, then discards all collected measurements.
    */
+  /**
+   * A new (unstarted) thread running a client, of the kind set by {@link #CLIENT_THREADS_PROPERTY}.
+   */
+  private static Thread newClientThread(Properties props, Runnable client, int index) {
+    String kind = props.getProperty(CLIENT_THREADS_PROPERTY, "platform");
+    switch (kind) {
+    case "platform":
+      return new Thread(client, "ClientThread-" + index);
+    case "virtual":
+      return Thread.ofVirtual().name("ClientThread-" + index).unstarted(client);
+    default:
+      throw new IllegalArgumentException(CLIENT_THREADS_PROPERTY + " must be platform or virtual, not " + kind);
+    }
+  }
+
   private static void runWarmup(Properties props, String dbname, int threadcount,
                                 double targetperthreadperms, Workload workload, Tracer tracer,
                                 long warmupExecutionTime) {
@@ -548,7 +576,8 @@ public final class Client {
 
     final Map<Thread, ClientThread> warmupThreads = new HashMap<>(threadcount);
     for (ClientThread client : warmupClients) {
-      warmupThreads.put(new Thread(tracer.wrap(client, "ClientThread")), client);
+      warmupThreads.put(newClientThread(props, tracer.wrap(client, "ClientThread"), warmupThreads.size()),
+          client);
     }
     for (Thread t : warmupThreads.keySet()) {
       t.start();
