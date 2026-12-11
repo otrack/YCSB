@@ -268,6 +268,19 @@ public class CoreWorkload extends Workload {
   public static final String ZERO_PADDING_PROPERTY = "zeropadding";
 
   /**
+   * The rank of this client among the clients that run the workload together
+   * (0 to insertclients-1).  With several clients, each one numbers its
+   * run-phase inserts from recordcount, so they would all insert the same
+   * keys; the keys of the run phase are therefore interleaved: client i of n
+   * inserts (and reads back, under the latest distribution) the keys
+   * recordcount + k*n + i.  The keys of the load phase are unchanged.
+   */
+  public static final String INSERT_CLIENT_PROPERTY = "insertclient";
+
+  /** The number of clients that run the workload together (default 1). */
+  public static final String INSERT_CLIENTS_PROPERTY = "insertclients";
+
+  /**
    * The default zero padding value. Matches integer sort order
    */
   public static final String ZERO_PADDING_PROPERTY_DEFAULT = "1";
@@ -366,6 +379,8 @@ public class CoreWorkload extends Workload {
   protected long fieldcount;
   protected long recordcount;
   protected int zeropadding;
+  protected long insertclient;
+  protected long insertclients;
   protected int insertionRetryLimit;
   protected int insertionRetryInterval;
 
@@ -457,6 +472,12 @@ public class CoreWorkload extends Workload {
     }
     zeropadding =
         Integer.parseInt(p.getProperty(ZERO_PADDING_PROPERTY, ZERO_PADDING_PROPERTY_DEFAULT));
+    insertclients = Long.parseLong(p.getProperty(INSERT_CLIENTS_PROPERTY, "1"));
+    insertclient = Long.parseLong(p.getProperty(INSERT_CLIENT_PROPERTY, "0"));
+    if (insertclients < 1 || insertclient < 0 || insertclient >= insertclients) {
+      System.err.println("insertclient must be between 0 and insertclients-1.");
+      System.exit(-1);
+    }
 
     readallfields = Boolean.parseBoolean(
         p.getProperty(READ_ALL_FIELDS_PROPERTY, READ_ALL_FIELDS_PROPERTY_DEFAULT));
@@ -705,6 +726,14 @@ public class CoreWorkload extends Workload {
     measurements.reportStatus("VERIFY", verifyStatus);
   }
 
+  /** The name of a key of the run phase: see {@link #INSERT_CLIENT_PROPERTY}. */
+  protected String transactionKeyName(long keynum) {
+    if (insertclients > 1 && keynum >= recordcount) {
+      keynum = recordcount + (keynum - recordcount) * insertclients + insertclient;
+    }
+    return CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+  }
+
   protected long nextKeynum() {
     long keynum;
     if (keychooser instanceof ExponentialGenerator) {
@@ -723,7 +752,7 @@ public class CoreWorkload extends Workload {
     // choose a random key
     long keynum = nextKeynum();
 
-    String keyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+    String keyname = transactionKeyName(keynum);
 
     HashSet<String> fields = null;
 
@@ -750,7 +779,7 @@ public class CoreWorkload extends Workload {
     // choose a random key
     long keynum = nextKeynum();
 
-    String keyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+    String keyname = transactionKeyName(keynum);
 
     HashSet<String> fields = null;
 
@@ -797,7 +826,7 @@ public class CoreWorkload extends Workload {
     // choose a random key
     long keynum = nextKeynum();
 
-    String startkeyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+    String startkeyname = transactionKeyName(keynum);
 
     // choose a random scan length
     int len = scanlength.nextValue().intValue();
@@ -819,7 +848,7 @@ public class CoreWorkload extends Workload {
     // choose a random key
     long keynum = nextKeynum();
 
-    String keyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+    String keyname = transactionKeyName(keynum);
 
     HashMap<String, ByteIterator> values;
 
@@ -839,7 +868,7 @@ public class CoreWorkload extends Workload {
     long keynum = transactioninsertkeysequence.nextValue();
 
     try {
-      String dbkey = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+      String dbkey = transactionKeyName(keynum);
 
       HashMap<String, ByteIterator> values = buildValues(dbkey);
       db.insert(table, dbkey, values);
