@@ -36,7 +36,7 @@ ARG BINDINGS=""
 RUN if echo "$BINDINGS" | grep -q "swiftpaxos"; then \
         echo "SwiftPaxos binding requested, building swiftpaxos-client first..."; \
         cd /tmp && \
-        git clone --branch container https://github.com/imdea-software/swiftpaxos.git && \
+        git clone --branch accord https://github.com/imdea-software/swiftpaxos.git && \
         cd swiftpaxos && \
         make && \
         cd /ycsb; \

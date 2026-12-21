@@ -192,13 +192,25 @@ public class SwiftPaxosClient extends DB {
 
   /**
    * The constraint check of the Calvin micro-benchmark (the sum of the counters is non-negative) makes the writes of
-   * a transaction depend on its reads, which a one-shot transaction cannot do. Rather than skipping the check, which
-   * would make the comparison with the systems that evaluate it unfair, it is reported as not implemented: run the
-   * benchmark with {@code calvin.checkinvariant=false} (the default), which calls {@link #increment}.
+   * a transaction depend on its reads. Accord (protocol {@code accord}) evaluates it: the transaction carries a guard
+   * ({@link SwiftPaxos.Op#guard}) and the coordinator writes only if it holds on the values read. A one-shot
+   * transaction (Janus) cannot do it: Janus rejects a transaction with a guard, so this reports an error, rather than
+   * skipping the check, which would make the comparison with the systems that evaluate it unfair.
    */
   @Override
   public Status checkAndIncrement(String table, String[] keys, String field) {
-    return Status.NOT_IMPLEMENTED;
+    try {
+      List<SwiftPaxos.Op> ops = new ArrayList<>(keys.length + 1);
+      ops.add(SwiftPaxos.Op.guard(field));
+      for (String key : keys) {
+        ops.add(SwiftPaxos.Op.incr(hash(key), field, 1));
+      }
+      byte[][] res = handle.execute(ops);
+      return res.length == ops.size() ? Status.OK : Status.ERROR;
+    } catch (Exception e) {
+      e.printStackTrace();
+    }
+    return Status.ERROR;
   }
 
   /**
